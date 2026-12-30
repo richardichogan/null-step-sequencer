@@ -1,662 +1,344 @@
 /*
   ==============================================================================
     PluginProcessor.cpp
-    Step Sequencer - MIDI Step Sequencer to Component Spec
+    Step Sequencer - follows the host's own clock and sends notes
   ==============================================================================
 */
 
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
-#include <algorithm>
-#include <fstream>
-#include <iostream>
-#include <chrono>
-#include <ctime>
 
-//==============================================================================
+namespace
+{
+    constexpr double stepBeats[] = { 1.0, 0.5, 0.25, 0.125 };
+
+    // One bit for each semitone above the key
+    constexpr int bits (std::initializer_list<int> notes) { int b = 0; for (int n : notes) b |= 1 << n; return b; }
+    constexpr int scales[] =
+    {
+        0xfff,                          // Chromatic
+        bits ({ 0, 2, 4, 5, 7, 9, 11 }), // Major
+        bits ({ 0, 2, 3, 5, 7, 8, 10 }), // Minor
+        bits ({ 0, 2, 3, 5, 7, 9, 10 }), // Dorian
+        bits ({ 0, 1, 3, 5, 7, 8, 10 }), // Phrygian
+        bits ({ 0, 2, 4, 5, 7, 9, 10 }), // Mixolydian
+        bits ({ 0, 2, 4, 7, 9 })         // Pentatonic
+    };
+}
+
 StepSequencerAudioProcessor::StepSequencerAudioProcessor()
-     : AudioProcessor (BusesProperties()
-                       .withInput  ("Input",  juce::AudioChannelSet::disabled(), false)
-                       .withOutput ("Output", juce::AudioChannelSet::stereo(), true) // Dummy output for Live VST3 compatibility
-                       ),
-       apvts (*this, nullptr, "Parameters", createParams())
-{
-    // Initialize all tracks
-    // Initialize with 1 track by default
-    tracks.resize(1);
-    trackRepeat.resize(1, 1);
-    trackEnabled.resize(1, true);
-    
-    tracks[0].resize(32);
-    for (auto& s : tracks[0]) {
-        s.active = false; // Default to silence
-        s.note = 60; // C3
-        s.velocity = 100;
-        s.gate = 0.5f;
-    }
-    steps = &tracks[0]; // Point to first track
-}
-
-StepSequencerAudioProcessor::~StepSequencerAudioProcessor()
+    // The silent stereo output is only there because Live expects one
+    : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+      apvts (*this, nullptr, "Parameters", createLayout())
 {
 }
 
-//==============================================================================
-juce::AudioProcessorValueTreeState::ParameterLayout StepSequencerAudioProcessor::createParams()
+juce::AudioProcessorValueTreeState::ParameterLayout StepSequencerAudioProcessor::createLayout()
 {
-    std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
-    
-    // Global Parameters
-    params.push_back(std::make_unique<juce::AudioParameterInt>(
-        juce::ParameterID("numSteps", 1), "Steps", 1, 32, 16));
-
-    params.push_back(std::make_unique<juce::AudioParameterChoice>(
-        juce::ParameterID("rate", 1), "Rate",
-        juce::StringArray { "1/4", "1/8", "1/16", "1/32" }, 2)); // Default 1/16
-        
-    params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID("swing", 1), "Swing", 0.0f, 100.0f, 0.0f));
-    
-    params.push_back(std::make_unique<juce::AudioParameterChoice>(
-        juce::ParameterID("key", 1), "Key",
-        juce::StringArray { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }, 0)); // Default C
-    
-    params.push_back(std::make_unique<juce::AudioParameterChoice>(
-        juce::ParameterID("scale", 1), "Scale",
-        juce::StringArray { "Chromatic", "Major", "Minor", "Dorian", "Phrygian", "Mixolydian", "Pentatonic" }, 0)); // Default Chromatic
-
-    params.push_back(std::make_unique<juce::AudioParameterInt>(
-        juce::ParameterID("octave", 1), "Octave", -3, 3, 0)); // Default 0
-
-    // Hidden parameter to force DAW to detect state changes
-    params.push_back(std::make_unique<juce::AudioParameterInt>(
-        juce::ParameterID("_stateVersion", 1), "_StateVersion", 0, 999999, 0));
-
-    return { params.begin(), params.end() };
+    using juce::ParameterID;
+    juce::AudioProcessorValueTreeState::ParameterLayout layout;
+    layout.add (std::make_unique<juce::AudioParameterInt> (ParameterID { "numSteps", 1 }, "Steps", 1, 32, 16));
+    layout.add (std::make_unique<juce::AudioParameterChoice> (ParameterID { "rate", 1 }, "Rate", juce::StringArray { "1/4", "1/8", "1/16", "1/32" }, 2));
+    layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { "swing", 1 }, "Swing", juce::NormalisableRange<float> (0.0f, 100.0f), 0.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return juce::String (juce::roundToInt (v)) + "%"; })));
+    layout.add (std::make_unique<juce::AudioParameterChoice> (ParameterID { "key", 1 }, "Key", juce::StringArray { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }, 0));
+    layout.add (std::make_unique<juce::AudioParameterChoice> (ParameterID { "scale", 1 }, "Scale", juce::StringArray { "Chromatic", "Major", "Minor", "Dorian", "Phrygian", "Mixolydian", "Pentatonic" }, 0));
+    layout.add (std::make_unique<juce::AudioParameterInt> (ParameterID { "octave", 1 }, "Octave", -3, 3, 0,
+        juce::AudioParameterIntAttributes().withStringFromValueFunction ([] (int v, int) { return (v > 0 ? "+" : "") + juce::String (v); })));
+    return layout;
 }
 
-const juce::String StepSequencerAudioProcessor::getName() const { return "Step Sequencer"; }
-bool StepSequencerAudioProcessor::acceptsMidi() const { return true; }
-bool StepSequencerAudioProcessor::producesMidi() const { return true; }
-bool StepSequencerAudioProcessor::isMidiEffect() const { return false; }
-double StepSequencerAudioProcessor::getTailLengthSeconds() const { return 0.0; }
-int StepSequencerAudioProcessor::getNumPrograms() { return 1; }
-int StepSequencerAudioProcessor::getCurrentProgram() { return 0; }
-void StepSequencerAudioProcessor::setCurrentProgram (int index) { juce::ignoreUnused (index); }
-const juce::String StepSequencerAudioProcessor::getProgramName (int index) { juce::ignoreUnused (index); return {}; }
-void StepSequencerAudioProcessor::changeProgramName (int index, const juce::String& newName) { juce::ignoreUnused (index, newName); }
-
-//==============================================================================
-void StepSequencerAudioProcessor::prepareToPlay (double sRate, int samplesPerBlock)
+void StepSequencerAudioProcessor::prepareToPlay (double sampleRate, int)
 {
-    juce::ignoreUnused(samplesPerBlock);
-    sampleRate = (sRate > 0.0) ? sRate : 44100.0;
-    accumulatedSamples = 0.0;
-    currentStepIndex = 0;
-    samplesRemainingForGate = 0;
-    lastNote = -1;
+    rate = sampleRate > 0.0 ? sampleRate : 44100.0;
+    running = false;
+    ringing = -1;
 }
 
-void StepSequencerAudioProcessor::releaseResources() {}
-
-#ifndef JucePlugin_PreferredChannelConfigurations
 bool StepSequencerAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
-    // IS_SYNTH logic: 0 Input, Stereo Output
-    if (layouts.getMainInputChannelSet() != juce::AudioChannelSet::disabled()) return false;
-    if (layouts.getMainOutputChannelSet() == juce::AudioChannelSet::disabled()) return false;
-    return true;
+    return layouts.getMainInputChannelSet().isDisabled() && ! layouts.getMainOutputChannelSet().isDisabled();
 }
-#endif
 
-void StepSequencerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
+void StepSequencerAudioProcessor::silence (juce::MidiBuffer& midi, int sample)
 {
-    // Clear dummy audio buffer to silence
-    buffer.clear();
+    if (ringing >= 0) midi.addEvent (juce::MidiMessage::noteOff (1, ringing), sample);
+    ringing = -1;
+}
 
-    juce::AudioPlayHead* playHead = getPlayHead();
-    if (!playHead) return;
+// Which pattern, and which step in it, falls at this point in the song
+bool StepSequencerAudioProcessor::locate (juce::int64 stepNumber, int length, Place& place) const
+{
+    int total = 0;
+    for (int i = 0; i < live.count; ++i)
+        if (live.patterns[(size_t) i].enabled) total += live.patterns[(size_t) i].repeat;
+    if (stepNumber < 0 || total == 0) return false;
 
-    bool hostIsPlaying = false;
-    double hostBPM = 120.0;
-
-    // Modern PlayHead API
-    if (auto positionOpt = playHead->getPosition())
+    place.step = (int) (stepNumber % length);
+    int round = (int) ((stepNumber / length) % total);
+    for (int i = 0; i < live.count; ++i)
     {
-        const auto& pos = *positionOpt;
-        
-        if (auto ts = pos.getTimeSignature()) {
-            timeSignatureNumerator = ts->numerator;
-            timeSignatureDenominator = ts->denominator;
-        }
-        
-        if (auto bpm = pos.getBpm()) {
-            hostBPM = *bpm;
-        }
-        
-        hostIsPlaying = pos.getIsPlaying();
-    }
-    
-    // Check state change
-    if (!hostIsPlaying) {
-        // Send All Notes Off if we just stopped
-        if (isPlaying) {
-            midiMessages.addEvent(juce::MidiMessage::allNotesOff(1), 0);
-            isPlaying = false;
-            samplesRemainingForGate = 0;
-            accumulatedSamples = 0;
-            
-            // RESET TO START: Go back to track 1, step 1
-            currentStepIndex = 0;
-            barsPlayedOnCurrentTrack = 0;
-            beatsPlayedInCurrentBar = 0;
-            switchToTrack(0); // Back to first track
-        }
-        return;
-    }
-    
-    // Just started playing - ensure we're at the beginning
-    if (!isPlaying) {
-        currentStepIndex = 0;
-        barsPlayedOnCurrentTrack = 0;
-        beatsPlayedInCurrentBar = 0;
-        accumulatedSamples = 0;
-    }
-    
-    isPlaying = true;
-    currentBPM = hostBPM > 0 ? hostBPM : 120.0;
-    
-    // Calculate Timing
-    double samplesPerMinute = sampleRate * 60.0;
-    double currentSamplesPerBeat = samplesPerMinute / currentBPM;
-    
-    // Rate Multiplier (simplified for 1/16 default)
-    int rateIndex = (int) *apvts.getRawParameterValue("rate");
-    double rateMult = 1.0;
-    if (rateIndex == 0) rateMult = 1.0; // 1/4 (1 beat)
-    else if (rateIndex == 1) rateMult = 0.5; // 1/8
-    else if (rateIndex == 2) rateMult = 0.25; // 1/16
-    else if (rateIndex == 3) rateMult = 0.125; // 1/32
-    
-    double samplesPerStep = currentSamplesPerBeat * rateMult;
-    
-    // Safety check
-    if (samplesPerStep < 32.0) samplesPerStep = 32.0;
-
-    int numSamples = buffer.getNumSamples();
-    int sampleOffset = 0;
-    
-    while (sampleOffset < numSamples)
-    {
-        // 1. Handle Note Offs
-        if (samplesRemainingForGate > 0) {
-            samplesRemainingForGate--;
-            if (samplesRemainingForGate == 0 && lastNote != -1) {
-                midiMessages.addEvent(juce::MidiMessage::noteOff(1, lastNote), sampleOffset);
-                lastNote = -1;
-            }
-        }
-        
-        // 2. Scheduler logic
-        // If we are at the start of a new step
-        accumulatedSamples += 1.0;
-        
-        if (accumulatedSamples >= samplesPerStep) {
-            accumulatedSamples -= samplesPerStep;
-            
-            // Advance Step
-            int numSteps = (int) *apvts.getRawParameterValue("numSteps");
-            
-            // Advance to next step
-            currentStepIndex++;
-            
-            // Check if we finished a full sequence loop
-            if (currentStepIndex >= numSteps) {
-                currentStepIndex = 0;
-                
-                // We completed one full loop
-                barsPlayedOnCurrentTrack++;
-                
-                // Track Switch Logic: Check if we've played enough loops
-                if (barsPlayedOnCurrentTrack >= trackRepeat[currentTrack]) {
-                    barsPlayedOnCurrentTrack = 0;
-                    
-                    // Find next enabled track
-                    int nextTrack = currentTrack;
-                    int numTracks = getNumTracks();
-                    
-                    // Safety break loop
-                    int attempts = 0;
-                    while(attempts < numTracks) {
-                        nextTrack = (nextTrack + 1) % numTracks;
-                        if (trackEnabled[nextTrack]) {
-                            switchToTrack(nextTrack);
-                            break;
-                        }
-                        attempts++;
-                    }
-                }
-            }
-            
-            // Trigger New Note
-            Step& s = (*steps)[currentStepIndex];
-            if (s.active) {
-                // If it's a TIED step, we do NOT trigger a new note. 
-                // We just let the previous note continue ringing (because its gate was long enough).
-                if (!s.isTied) {
-                    // Determine velocity and probability
-                    if (juce::Random::getSystemRandom().nextFloat() <= s.prob) {
-                         // Kill previous note if still ringing (monophonic sequencer)
-                         if (lastNote != -1) {
-                             midiMessages.addEvent(juce::MidiMessage::noteOff(1, lastNote), sampleOffset);
-                         }
-                         
-                         int octaveShift = (int)*apvts.getRawParameterValue("octave");
-                         lastNote = juce::jlimit(0, 127, s.note + (octaveShift * 12));
-                         
-                         midiMessages.addEvent(juce::MidiMessage::noteOn(1, lastNote, (juce::uint8)s.velocity), sampleOffset);
-                         
-                         // Calculate Gate Length
-                         samplesRemainingForGate = (long)(samplesPerStep * s.gate);
-                         
-                         // DEBUG: if gate is large, print it? No console for VST.
-                         // But logic assumes s.gate is e.g. 5.0 for a long tie.
-                    }
-                }
-                // Important: If it IS tied, we don't do anything. 
-                // We rely on samplesRemainingForGate from the previous "START" step to keep counting down.
-                // NOTE: If the user ties steps but the "start" step wasn't set to a long gate, the note will cut off early.
-                // The Editor logic handles setting the start step gate.
-            }
-        }
-        
-        sampleOffset++;
-    }
-}
-
-//==============================================================================
-bool StepSequencerAudioProcessor::hasEditor() const { return true; }
-juce::AudioProcessorEditor* StepSequencerAudioProcessor::createEditor() { return new StepSequencerAudioProcessorEditor (*this); }
-
-//==============================================================================
-void StepSequencerAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
-{
-    // Ensure all params are consistent before saving
-    apvts.state.setProperty("numTracks", getNumTracks(), nullptr);
-    
-    // Save Track Data manually or as a child tree
-    juce::ValueTree tracksTree("TRACKS");
-    for (int t = 0; t < getNumTracks(); ++t) {
-        juce::ValueTree trackNode("TRACK");
-        trackNode.setProperty("index", t, nullptr);
-        trackNode.setProperty("repeat", trackRepeat[t], nullptr);
-        trackNode.setProperty("enabled", (bool)trackEnabled[t], nullptr);
-        
-        // Save Steps
-        juce::ValueTree stepsTree("STEPS");
-        for (int s = 0; s < (int)tracks[t].size(); ++s) {
-            const auto& step = tracks[t][s];
-            // Save ALL steps (not just non-default ones) to ensure velocity/prob changes on inactive steps are preserved
-            juce::ValueTree stepNode("STEP");
-            stepNode.setProperty("i", s, nullptr);
-            stepNode.setProperty("n", step.note, nullptr);
-            stepNode.setProperty("v", step.velocity, nullptr);
-            stepNode.setProperty("g", step.gate, nullptr);
-            stepNode.setProperty("p", step.prob, nullptr);
-            stepNode.setProperty("a", step.active, nullptr);
-            stepNode.setProperty("t", step.isTied, nullptr);
-            stepsTree.addChild(stepNode, -1, nullptr);
-        }
-        trackNode.addChild(stepsTree, -1, nullptr);
-        tracksTree.addChild(trackNode, -1, nullptr);
-    }
-    
-    // Copy current state from APVTS
-    juce::ValueTree currentState = apvts.copyState();
-    
-    // Remove ALL existing TRACKS nodes to prevent accumulation of history
-    while (currentState.getChildWithName("TRACKS").isValid()) {
-        currentState.removeChild(currentState.getChildWithName("TRACKS"), nullptr);
-    }
-        
-    currentState.addChild(tracksTree, -1, nullptr);
-    
-    std::unique_ptr<juce::XmlElement> xml (currentState.createXml());
-    
-    copyXmlToBinary (*xml, destData);
-}
-
-void StepSequencerAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
-{
-    std::unique_ptr<juce::XmlElement> xmlState (getXmlFromBinary (data, sizeInBytes));
-    if (xmlState.get() != nullptr) {
-        if (xmlState->hasTagName (apvts.state.getType())) {
-            juce::ValueTree newState = juce::ValueTree::fromXml (*xmlState);
-            apvts.replaceState (newState);
-            
-            // Restore Tracks
-            juce::ValueTree tracksTree = newState.getChildWithName("TRACKS");
-            if (tracksTree.isValid()) {
-                int numTracksSaved = tracksTree.getNumChildren();
-                
-                // Clear and resize to match saved state
-                tracks.clear();
-                trackRepeat.clear();
-                trackEnabled.clear();
-                tracks.resize((size_t)numTracksSaved);
-                trackRepeat.resize((size_t)numTracksSaved, 1);
-                trackEnabled.resize((size_t)numTracksSaved, true);
-                
-                for (int t = 0; t < numTracksSaved; ++t) {
-                    juce::ValueTree trackNode = tracksTree.getChild(t);
-                    trackRepeat[(size_t)t] = (int)trackNode.getProperty("repeat", 1);
-                    trackEnabled[(size_t)t] = (bool)trackNode.getProperty("enabled", true);
-                    
-                    // Initialize steps default
-                    tracks[(size_t)t].resize(32);
-                     for (auto& s : tracks[(size_t)t]) { s.active = false; s.isTied = false; s.note = 60; s.velocity = 100; s.prob = 1.0f; }
-
-                    juce::ValueTree stepsTree = trackNode.getChildWithName("STEPS");
-                    
-                    for (int s = 0; s < stepsTree.getNumChildren(); ++s) {
-                        juce::ValueTree stepNode = stepsTree.getChild(s);
-                        int idx = (int)stepNode.getProperty("i", -1);
-                        bool active = (bool)stepNode.getProperty("a", false);
-                        int note = (int)stepNode.getProperty("n", 60);
-                        
-                        if (idx >= 0 && idx < (int)tracks[(size_t)t].size()) {
-                            tracks[(size_t)t][(size_t)idx].note = note;
-                            tracks[(size_t)t][(size_t)idx].velocity = (int)stepNode.getProperty("v", 100);
-                            tracks[(size_t)t][(size_t)idx].gate = (float)stepNode.getProperty("g", 0.5f);
-                            tracks[(size_t)t][(size_t)idx].prob = (float)stepNode.getProperty("p", 1.0f);
-                            tracks[(size_t)t][(size_t)idx].active = active;
-                            tracks[(size_t)t][(size_t)idx].isTied = (bool)stepNode.getProperty("t", false);
-                        }
-                    }
-                }
-                
-                // Reset pointers
-                currentTrack = 0;
-                if (!tracks.empty()) steps = &tracks[0];
-            }
-        }
-    }
-    
-    // Notify editor to rebuild UI if it exists
-    if (auto* editor = dynamic_cast<StepSequencerAudioProcessorEditor*>(getActiveEditor())) {
-        editor->rebuildTrackControls();
-        editor->updateTracksLabel();
-        editor->updateInspector();
-        editor->repaint();
-    }
-}
-
-//==============================================================================
-void StepSequencerAudioProcessor::randomizePattern(float amount)
-{
-    if (amount <= 0.0f) return;
-    
-    int rootNote = (int)*apvts.getRawParameterValue("key");
-    int scaleType = (int)*apvts.getRawParameterValue("scale");
-    
-    auto& random = juce::Random::getSystemRandom();
-    for (auto& s : *steps) {
-        // Randomize: Chaos generator - completely replaces values
-        if (random.nextFloat() < amount) {
-            // Structural changes
-            s.active = random.nextFloat() > 0.3f; // 70% chance to be active
-            
-            // Note changes (Total replacement)
-            s.note = getRandomNoteInScale(rootNote, scaleType, 3, 5); // C3-C5
-            
-            // Timbre changes (Total replacement)
-            s.velocity = random.nextInt(60) + 60; // 60-119 range
-            s.gate = 0.2f + (random.nextFloat() * 0.8f);
-            s.prob = 0.7f + (random.nextFloat() * 0.3f);
-            
-            // Clear ties usually in randomization to avoid broken chains
-            s.isTied = false;
-        }
-    }
-    
-    // Safety pass for ties? 
-    // Ideally we should validate ties, but for now simple random is fine.
-}
-
-void StepSequencerAudioProcessor::mutatePattern(float amount)
-{
-    if (amount <= 0.0f) return;
-    
-    int rootNote = (int)*apvts.getRawParameterValue("key");
-    int scaleType = (int)*apvts.getRawParameterValue("scale");
-    
-    auto& random = juce::Random::getSystemRandom();
-    for (auto& s : *steps) {
-        // Mutate: Evolution - Shifts existing values slightly
-        // Apply to ACTIVE steps mostly to preserve structure
-        if (s.active && random.nextFloat() < amount) {
-            int type = random.nextInt(4);
-            
-            if (type == 0) {
-                // Pitch Shift (Small Interval)
-                // Find index in scale and move +/- 1 or 2
-                // Simplified: just try to find nearby scale note
-                int offset = random.nextBool() ? 1 : -1;
-                if (random.nextFloat() > 0.7f) offset *= 2; // Occasional larger jump
-                
-                // We don't have a "getIndexOfNote" easily, so just brute force search nearby
-                int tries = 0;
-                int candidate = s.note + offset;
-                while (!isNoteInScale(candidate, rootNote, scaleType) && tries < 5) {
-                    candidate += (offset > 0 ? 1 : -1);
-                    tries++;
-                }
-                if (isNoteInScale(candidate, rootNote, scaleType)) {
-                    s.note = juce::jlimit(0, 127, candidate);
-                }
-            }
-            else if (type == 1) {
-                // Velocity Nudge (+/- 15)
-                int diff = random.nextInt(30) - 15;
-                s.velocity = juce::jlimit(1, 127, s.velocity + diff);
-            }
-            else if (type == 2) {
-                // Gate Nudge (+/- 10%)
-                float diff = (random.nextFloat() * 0.2f) - 0.1f;
-                s.gate = juce::jlimit(0.1f, 1.0f, s.gate + diff);
-            }
-            else if (type == 3) {
-                 // Probability Nudge
-                 float diff = (random.nextFloat() * 0.2f) - 0.1f;
-                 s.prob = juce::jlimit(0.0f, 1.0f, s.prob + diff);
-            }
-        }
-        else if (!s.active && random.nextFloat() < (amount * 0.1f)) {
-             // Very rare chance to revive a dead step
-             s.active = true;
-             s.velocity = 80;
-        }
-    }
-}
-
-void StepSequencerAudioProcessor::switchToTrack(int trackIndex)
-{
-    if (trackIndex >= 0 && trackIndex < getNumTracks() && trackIndex != currentTrack) {
-        currentTrack = trackIndex;
-        steps = &tracks[currentTrack]; // Update pointer
-        currentStepIndex = 0; // Reset step position when switching tracks
-    }
-}
-
-void StepSequencerAudioProcessor::clearPattern()
-{
-    // Reset all steps in current track to default state
-    for (auto& s : *steps) {
-        s.active = false;
-        s.isTied = false;
-        s.note = 60;
-        s.velocity = 100;
-        s.gate = 0.5f;
-        s.prob = 1.0f;
-    }
-}
-
-void StepSequencerAudioProcessor::invertPattern()
-{
-    // Flip the active/inactive state of all steps
-    for (auto& s : *steps) {
-        s.active = !s.active;
-    }
-}
-
-void StepSequencerAudioProcessor::reversePattern()
-{
-    // Reverse the order of steps (only within the active numSteps range)
-    int numSteps = (int)*apvts.getRawParameterValue("numSteps");
-    if (numSteps > 0 && numSteps <= (int)steps->size()) {
-        std::reverse(steps->begin(), steps->begin() + numSteps);
-    }
-}
-
-void StepSequencerAudioProcessor::euclideanPattern(int hits, int steps)
-{
-    // Bjorklund algorithm for Euclidean rhythm generation
-    // Distribute 'hits' evenly across 'steps'
-    
-    if (hits <= 0 || steps <= 0 || hits > steps) return;
-    
-    // Clear pattern first
-    for (auto& s : *this->steps) {
-        s.active = false;
-        s.isTied = false;
-    }
-    
-    // Simple Euclidean distribution using Bresenham-like algorithm
-    int bucket = 0;
-    for (int i = 0; i < steps && i < (int)this->steps->size(); ++i) {
-        bucket += hits;
-        if (bucket >= steps) {
-            bucket -= steps;
-            (*this->steps)[i].active = true;
-        }
-    }
-}
-
-bool StepSequencerAudioProcessor::isNoteInScale(int midiNote, int rootNote, int scaleType)
-{
-    // Scale intervals (semitones from root)
-    static const int chromatic[] = {0,1,2,3,4,5,6,7,8,9,10,11};
-    static const int major[] = {0,2,4,5,7,9,11};
-    static const int minor[] = {0,2,3,5,7,8,10};
-    static const int dorian[] = {0,2,3,5,7,9,10};
-    static const int phrygian[] = {0,1,3,5,7,8,10};
-    static const int mixolydian[] = {0,2,4,5,7,9,10};
-    static const int pentatonic[] = {0,2,4,7,9};
-    
-    const int* intervals = nullptr;
-    int count = 0;
-    
-    switch(scaleType) {
-        case 0: intervals = chromatic; count = 12; break;
-        case 1: intervals = major; count = 7; break;
-        case 2: intervals = minor; count = 7; break;
-        case 3: intervals = dorian; count = 7; break;
-        case 4: intervals = phrygian; count = 7; break;
-        case 5: intervals = mixolydian; count = 7; break;
-        case 6: intervals = pentatonic; count = 5; break;
-        default: return true;
-    }
-    
-    int noteClass = midiNote % 12;
-    int offset = (noteClass - rootNote + 12) % 12;
-    
-    for (int i = 0; i < count; ++i) {
-        if (intervals[i] == offset) return true;
+        const auto& p = live.patterns[(size_t) i];
+        if (! p.enabled) continue;
+        if (round < p.repeat) { place.pattern = i; return true; }
+        round -= p.repeat;
     }
     return false;
 }
 
-int StepSequencerAudioProcessor::getRandomNoteInScale(int rootNote, int scaleType, int minOctave, int maxOctave)
+void StepSequencerAudioProcessor::processBlock (juce::AudioBuffer<float>& audio, juce::MidiBuffer& midi)
 {
-    // Scale intervals (semitones from root)
-    static const int chromatic[] = {0,1,2,3,4,5,6,7,8,9,10,11};
-    static const int major[] = {0,2,4,5,7,9,11};
-    static const int minor[] = {0,2,3,5,7,8,10};
-    static const int dorian[] = {0,2,3,5,7,9,10};
-    static const int phrygian[] = {0,1,3,5,7,8,10};
-    static const int mixolydian[] = {0,2,4,5,7,9,10};
-    static const int pentatonic[] = {0,2,4,7,9};
-    
-    const int* intervals = nullptr;
-    int count = 0;
-    
-    switch(scaleType) {
-        case 0: intervals = chromatic; count = 12; break;
-        case 1: intervals = major; count = 7; break;
-        case 2: intervals = minor; count = 7; break;
-        case 3: intervals = dorian; count = 7; break;
-        case 4: intervals = phrygian; count = 7; break;
-        case 5: intervals = mixolydian; count = 7; break;
-        case 6: intervals = pentatonic; count = 5; break;
-        default: intervals = chromatic; count = 12; break;
-    }
-    
-    auto& random = juce::Random::getSystemRandom();
-    
-    // Pick random octave in range
-    int octave = random.nextInt(juce::Range<int>(minOctave, maxOctave + 1));
-    
-    // Pick random scale degree
-    int degree = random.nextInt(count);
-    int interval = intervals[degree];
-    
-    // Calculate MIDI note: octave * 12 + root + interval
-    int midiNote = (octave * 12) + rootNote + interval;
-    
-    // Clamp to valid MIDI range
-    return juce::jlimit(0, 127, midiNote);
-}
+    audio.clear();
 
-void StepSequencerAudioProcessor::addTrack()
-{
-    std::vector<Step> newTrack(32);
-    for (auto& s : newTrack) {
-        s.active = false;
-        s.note = 60;
-        s.velocity = 100;
-        s.gate = 0.5f;
-        s.prob = 1.0f;
+    if (const juce::SpinLock::ScopedTryLockType hold (handover); hold.isLocked() && changed)
+    {
+        live = waiting;
+        changed = false;
     }
-    tracks.push_back(newTrack);
-    trackRepeat.push_back(1);
-    trackEnabled.push_back(true);
-    
-    // Update steps pointer after reallocation
-    if (currentTrack < (int)tracks.size()) {
-        steps = &tracks[currentTrack];
-    }
-}
 
-void StepSequencerAudioProcessor::removeTrack()
-{
-    if (tracks.size() > 1) {
-        tracks.pop_back();
-        trackRepeat.pop_back();
-        trackEnabled.pop_back();
-        
-        // Make sure currentTrack is still valid
-        if (currentTrack >= (int)tracks.size()) {
-            currentTrack = (int)tracks.size() - 1;
+    bool hostPlaying = false;
+    double bpm = 120.0;
+    juce::Optional<double> hostBeat;
+    if (auto* playHead = getPlayHead())
+        if (const auto where = playHead->getPosition())
+        {
+            hostPlaying = where->getIsPlaying();
+            if (const auto b = where->getBpm(); b && *b > 1.0) bpm = *b;
+            hostBeat = where->getPpqPosition();
         }
-        
-        // Update steps pointer after removal
-        steps = &tracks[currentTrack];
+
+    if (! hostPlaying)
+    {
+        if (running)
+        {
+            silence (midi, 0);
+            midi.addEvent (juce::MidiMessage::allNotesOff (1), 0);
+        }
+        running = false;
+        playing = false;
+        head = 0.0f;
+        return;
     }
+
+    const int samples = audio.getNumSamples();
+    const double perSample = bpm / (60.0 * rate);
+    const double beat = hostBeat ? *hostBeat : (running ? ownBeat : 0.0);
+    double from = expected;
+
+    // Just started, or the song jumped somewhere else
+    if (! running || std::abs (beat - expected) > juce::jmax (0.002, perSample * 8.0))
+    {
+        silence (midi, 0);
+        from = beat - 1.0e-6;
+    }
+    const double to = beat + samples * perSample;
+    running = true;
+    expected = ownBeat = to;
+    if (samples == 0) return;
+
+    const int length = numSteps();
+    const double size = stepBeats[juce::jlimit (0, 3, juce::roundToInt (value ("rate")))];
+    const double late = value ("swing") * 0.005;   // full swing puts every second step halfway to the next
+    const int shift = juce::roundToInt (value ("octave")) * 12;
+    const auto sampleAt = [&] (double t) { return juce::jlimit (0, samples - 1, juce::roundToInt ((t - beat) / perSample)); };
+
+    const auto last = (juce::int64) std::floor (to / size);
+    for (auto n = (juce::int64) std::floor (from / size) - 1; n <= last; ++n)
+    {
+        Place place {};
+        if (! locate (n, length, place)) continue;
+        const double when = ((double) n + (place.step % 2 == 1 ? late : 0.0)) * size;
+        if (when < from || when >= to) continue;
+
+        const auto& steps = live.patterns[(size_t) place.pattern].steps;
+        const auto& step = steps[(size_t) place.step];
+        if (ringing >= 0 && ringUntil <= when) silence (midi, sampleAt (ringUntil));
+        if (! step.active) continue;
+        if (step.tied && ringing >= 0) continue;
+        if (random.nextFloat() >= step.chance) continue;
+
+        // A tied step keeps the note going, so find where the last of them ends
+        double lasts = step.gate;
+        for (int k = 1; place.step + k < length; ++k)
+        {
+            const auto& next = steps[(size_t) (place.step + k)];
+            if (! next.active || ! next.tied) break;
+            lasts = k + ((place.step + k) % 2 == 1 ? late : 0.0) - (place.step % 2 == 1 ? late : 0.0) + next.gate;
+        }
+
+        const int at = sampleAt (when);
+        silence (midi, at);
+        ringing = juce::jlimit (0, 127, step.note + shift);
+        ringUntil = when + juce::jmax (0.02, lasts) * size;
+        midi.addEvent (juce::MidiMessage::noteOn (1, ringing, (juce::uint8) juce::jlimit (1, 127, step.velocity)), at);
+        ++strikes[(size_t) place.step];
+        playingPattern = place.pattern;
+    }
+    if (ringing >= 0 && ringUntil < to) silence (midi, sampleAt (ringUntil));
+
+    if (Place place {}; locate ((juce::int64) std::floor (beat / size), length, place))
+    {
+        playingPattern = place.pattern;
+        head = (float) (place.step + beat / size - std::floor (beat / size));
+        playing = true;
+    }
+    else playing = false;
 }
 
-#ifndef JucePlugin_PreferredChannelConfigurations
-juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+juce::AudioProcessorEditor* StepSequencerAudioProcessor::createEditor() { return new StepSequencerAudioProcessorEditor (*this); }
+
+//==============================================================================
+void StepSequencerAudioProcessor::getStateInformation (juce::MemoryBlock& data)
 {
-    return new StepSequencerAudioProcessor();
+    const auto now = getSong();
+    juce::ValueTree tracks ("TRACKS");
+    tracks.setProperty ("viewed", now.viewed, nullptr);
+    for (int t = 0; t < now.count; ++t)
+    {
+        const auto& p = now.patterns[(size_t) t];
+        juce::ValueTree track ("TRACK"), steps ("STEPS");
+        track.setProperty ("repeat", p.repeat, nullptr);
+        track.setProperty ("enabled", p.enabled, nullptr);
+        for (int i = 0; i < 32; ++i)
+        {
+            const auto& s = p.steps[(size_t) i];
+            steps.appendChild ({ "STEP", { { "i", i }, { "n", s.note }, { "v", s.velocity }, { "g", s.gate }, { "p", s.chance }, { "a", s.active }, { "t", s.tied } } }, nullptr);
+        }
+        track.appendChild (steps, nullptr);
+        tracks.appendChild (track, nullptr);
+    }
+
+    auto state = apvts.copyState();
+    state.removeChild (state.getChildWithName ("TRACKS"), nullptr);
+    state.appendChild (tracks, nullptr);
+    if (const auto xml = state.createXml()) copyXmlToBinary (*xml, data);
 }
-#endif
+
+void StepSequencerAudioProcessor::setStateInformation (const void* data, int size)
+{
+    const auto xml = getXmlFromBinary (data, size);
+    if (xml == nullptr || ! xml->hasTagName (apvts.state.getType())) return;
+
+    auto state = juce::ValueTree::fromXml (*xml);
+    const auto tracks = state.getChildWithName ("TRACKS");
+    if (tracks.isValid())
+    {
+        Song loaded;
+        loaded.count = juce::jlimit (1, Song::maxPatterns, tracks.getNumChildren());
+        loaded.viewed = juce::jlimit (0, loaded.count - 1, (int) tracks.getProperty ("viewed", 0));
+        for (int t = 0; t < juce::jmin (loaded.count, tracks.getNumChildren()); ++t)
+        {
+            const auto track = tracks.getChild (t);
+            auto& p = loaded.patterns[(size_t) t];
+            p.repeat = juce::jlimit (1, 16, (int) track.getProperty ("repeat", 1));
+            p.enabled = track.getProperty ("enabled", true);
+            for (const auto node : track.getChildWithName ("STEPS"))
+                if (const int i = node.getProperty ("i", -1); i >= 0 && i < 32)
+                    p.steps[(size_t) i] = { (bool) node.getProperty ("a", false), (bool) node.getProperty ("t", false),
+                                            juce::jlimit (0, 127, (int) node.getProperty ("n", 60)), juce::jlimit (1, 127, (int) node.getProperty ("v", 100)),
+                                            juce::jlimit (0.05f, 1.0f, (float) node.getProperty ("g", 0.5f)), juce::jlimit (0.0f, 1.0f, (float) node.getProperty ("p", 1.0f)) };
+        }
+        edit ([&] (Song& s) { s = loaded; });
+        state.removeChild (tracks, nullptr);
+    }
+    apvts.replaceState (state);
+}
+
+//==============================================================================
+bool StepSequencerAudioProcessor::isInScale (int note, int key, int scale)
+{
+    return (scales[juce::jlimit (0, 6, scale)] >> ((note - key + 132) % 12)) & 1;
+}
+
+int StepSequencerAudioProcessor::nearestInScale (int note) const
+{
+    const int key = juce::roundToInt (value ("key")), scale = juce::roundToInt (value ("scale"));
+    for (int away = 0; away < 12; ++away)
+        for (int n : { note + away, note - away })
+            if (n >= 0 && n < 128 && isInScale (n, key, scale)) return n;
+    return note;
+}
+
+void StepSequencerAudioProcessor::randomise (float amount)
+{
+    edit ([&] (Song& s)
+    {
+        auto& r = juce::Random::getSystemRandom();
+        for (auto& step : s.view().steps)
+            if (r.nextFloat() < amount)
+                step = { r.nextFloat() > 0.3f, false, nearestInScale (48 + r.nextInt (25)), 60 + r.nextInt (60), 0.2f + 0.75f * r.nextFloat(), 0.7f + 0.3f * r.nextFloat() };
+    });
+}
+
+void StepSequencerAudioProcessor::mutate (float amount)
+{
+    edit ([&] (Song& s)
+    {
+        auto& r = juce::Random::getSystemRandom();
+        const auto nudge = [&r] (float by) { return (r.nextFloat() * 2.0f - 1.0f) * by; };
+        for (auto& step : s.view().steps)
+        {
+            if (! step.active)
+            {
+                // Now and then a silent step wakes up
+                if (r.nextFloat() < amount * 0.1f) { step.active = true; step.velocity = 80; }
+                continue;
+            }
+            if (r.nextFloat() >= amount) continue;
+            switch (r.nextInt (4))
+            {
+                case 0:
+                {
+                    const int way = r.nextBool() ? 1 : -1;
+                    int n = step.note + way;
+                    while (n > 0 && n < 127 && nearestInScale (n) != n) n += way;
+                    step.note = juce::jlimit (0, 127, n);
+                    break;
+                }
+                case 1: step.velocity = juce::jlimit (1, 127, step.velocity + juce::roundToInt (nudge (18.0f))); break;
+                case 2: step.gate = juce::jlimit (0.1f, 1.0f, step.gate + nudge (0.15f)); break;
+                default: step.chance = juce::jlimit (0.1f, 1.0f, step.chance + nudge (0.15f)); break;
+            }
+        }
+    });
+}
+
+void StepSequencerAudioProcessor::clear()   { edit ([] (Song& s) { s.view().steps = {}; }); }
+void StepSequencerAudioProcessor::invert()  { edit ([] (Song& s) { for (auto& step : s.view().steps) { step.active = ! step.active; step.tied = false; } }); }
+void StepSequencerAudioProcessor::reverse() { edit ([n = numSteps()] (Song& s) { auto& steps = s.view().steps; std::reverse (steps.begin(), steps.begin() + n); }); }
+
+void StepSequencerAudioProcessor::euclid (int hits, int length)
+{
+    // Spreads the hits as evenly as they will go, starting on step 1 and repeating to fill the pattern
+    edit ([&] (Song& s)
+    {
+        for (int i = 0; i < 32; ++i)
+        {
+            auto& step = s.view().steps[(size_t) i];
+            step.active = (i % length) * hits % length < hits;
+            step.tied = false;
+        }
+    });
+}
+
+void StepSequencerAudioProcessor::addPattern (bool copyViewed)
+{
+    edit ([&] (Song& s)
+    {
+        if (s.count == Song::maxPatterns) return;
+        s.patterns[(size_t) s.count] = copyViewed ? s.view() : Pattern();
+        s.viewed = s.count++;
+    });
+}
+
+void StepSequencerAudioProcessor::removePattern()
+{
+    edit ([] (Song& s)
+    {
+        if (s.count == 1) return;
+        for (int i = s.viewed; i < s.count - 1; ++i) s.patterns[(size_t) i] = s.patterns[(size_t) i + 1];
+        s.viewed = juce::jmin (s.viewed, --s.count - 1);
+    });
+}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new StepSequencerAudioProcessor(); }

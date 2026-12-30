@@ -1,109 +1,129 @@
 /*
   ==============================================================================
     PluginProcessor.h
-    Step Sequencer - MIDI Step Sequencer for Ableton Live
+    Step Sequencer - follows the host's own clock and sends notes
   ==============================================================================
 */
 
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
-#include <vector>
+#include <array>
+
+struct Step
+{
+    bool active = false;
+    bool tied = false;      // carries on the note before it instead of starting a new one
+    int note = 60;
+    int velocity = 100;
+    float gate = 0.5f;      // how much of the step the note lasts
+    float chance = 1.0f;
+};
+
+struct Pattern
+{
+    std::array<Step, 32> steps {};
+    int repeat = 1;         // times round before the next pattern
+    bool enabled = true;
+};
+
+struct Song
+{
+    static constexpr int maxPatterns = 8;
+    std::array<Pattern, maxPatterns> patterns {};
+    int count = 1;
+    int viewed = 0;         // the one on screen, which need not be the one playing
+
+    Pattern& view() { return patterns[(size_t) viewed]; }
+    const Pattern& view() const { return patterns[(size_t) viewed]; }
+};
 
 class StepSequencerAudioProcessor : public juce::AudioProcessor
 {
 public:
     StepSequencerAudioProcessor();
-    ~StepSequencerAudioProcessor() override;
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
-    void releaseResources() override;
+    void releaseResources() override {}
+    bool isBusesLayoutSupported (const BusesLayout&) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
-    bool hasEditor() const override;
+    bool hasEditor() const override { return true; }
 
-    const juce::String getName() const override;
-    bool acceptsMidi() const override;
-    bool producesMidi() const override;
-    bool isMidiEffect() const override;
-    double getTailLengthSeconds() const override;
+    const juce::String getName() const override { return "Step Sequencer"; }
+    bool acceptsMidi() const override { return true; }
+    bool producesMidi() const override { return true; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.0; }
 
-    int getNumPrograms() override;
-    int getCurrentProgram() override;
-    void setCurrentProgram (int index) override;
-    const juce::String getProgramName (int index) override;
-    void changeProgramName (int index, const juce::String& newName) override;
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
 
-    void getStateInformation (juce::MemoryBlock& destData) override;
-    void setStateInformation (const void* data, int sizeInBytes) override;
-    
-    // Buses
-    #ifndef JucePlugin_PreferredChannelConfigurations
-    bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
-    #endif
+    void getStateInformation (juce::MemoryBlock&) override;
+    void setStateInformation (const void*, int) override;
 
-    // APVTS
     juce::AudioProcessorValueTreeState apvts;
-    
-    // Data structures for UI
-    struct Step { 
-        bool active = true; 
-        bool isTied = false;
-        int note = 60; 
-        int velocity = 100; 
-        float gate = 0.5f; // 0.1 to ~0.9
-        float prob = 1.0f; 
-    };
-    
-    // Multi-track system (dynamic)
-    std::vector<std::vector<Step>> tracks; // Dynamic list of tracks
-    std::vector<int> trackRepeat; // How many times to repeat each track before moving to next
-    std::vector<bool> trackEnabled; // Which tracks are active
-    int currentTrack = 0;
-    std::vector<Step>* steps = nullptr; // Pointer to current track for easy switching
-    int currentStepIndex = 0;
-    bool isPlaying = false;
-    
-    // Helper to add/remove tracks
-    void addTrack();
-    void removeTrack();
-    int getNumTracks() const { return (int)tracks.size(); }
-    
-    // Time Signature from Host
-    int timeSignatureNumerator = 4;
-    int timeSignatureDenominator = 4;
-    
-    // Track switching
-    int barsPlayedOnCurrentTrack = 0;
-    int beatsPlayedInCurrentBar = 0;
-    
-    // Generative Functions
-    void randomizePattern(float amount = 1.0f); // amount: 0.0 to 1.0
-    void mutatePattern(float amount = 0.2f);    // amount: 0.0 to 1.0
-    void clearPattern();                        // Reset all steps to default
-    void invertPattern();                       // Flip active/inactive states
-    void reversePattern();                      // Reverse step order
-    void euclideanPattern(int hits, int steps); // Euclidean rhythm generator
-    void switchToTrack(int trackIndex);
-    
-    // Helper Functions
-    bool isNoteInScale(int midiNote, int rootNote, int scaleType);
-    int getRandomNoteInScale(int rootNote, int scaleType, int minOctave, int maxOctave);
+
+    //==============================================================================
+    // Every change to the notes goes through here. The audio thread works from its
+    // own copy and picks up the new one when it can, so it never has to wait.
+    template <typename Change>
+    void edit (Change&& change)
+    {
+        {
+            const juce::ScopedLock sl (songLock);
+            change (song);
+            const juce::SpinLock::ScopedLockType hold (handover);
+            waiting = song;
+            changed = true;
+        }
+        updateHostDisplay (ChangeDetails().withNonParameterStateChanged (true));
+    }
+    Song getSong() const { const juce::ScopedLock sl (songLock); return song; }
+
+    void randomise (float amount);
+    void mutate (float amount);
+    void clear();
+    void invert();
+    void reverse();
+    void euclid (int hits, int length);
+    void addPattern (bool copyViewed);
+    void removePattern();
+
+    int numSteps() const { return juce::jlimit (1, 32, juce::roundToInt (value ("numSteps"))); }
+    static bool isInScale (int note, int key, int scale);
+    int nearestInScale (int note) const;
+
+    // For the window
+    std::atomic<bool> playing { false };
+    std::atomic<float> head { 0.0f };           // position within the pattern, in steps
+    std::atomic<int> playingPattern { 0 };
+    std::array<std::atomic<int>, 32> strikes {};
 
 private:
-    static juce::AudioProcessorValueTreeState::ParameterLayout createParams();
-    
-    // Timing state
-    double sampleRate = 44100.0;
-    double currentBPM = 120.0;
-    double samplesPerBeat = 22050.0;
-    
-    // Phasor / Accumulator concept (simplified for reliability)
-    double accumulatedSamples = 0.0;
-    
-    // Note State
-    int lastNote = -1;
-    long samplesRemainingForGate = 0;
-    
+    static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
+    float value (const char* id) const { return apvts.getRawParameterValue (id)->load(); }
+    void silence (juce::MidiBuffer&, int sample);
+
+    juce::CriticalSection songLock;
+    Song song;
+
+    juce::SpinLock handover;
+    Song waiting;
+    bool changed = false;
+
+    // Audio thread only
+    struct Place { int pattern, step; };
+    bool locate (juce::int64 stepNumber, int length, Place&) const;
+    Song live;
+    double rate = 44100.0, ownBeat = 0.0, expected = 0.0;
+    bool running = false;
+    int ringing = -1;
+    double ringUntil = 0.0;
+    juce::Random random;
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (StepSequencerAudioProcessor)
 };

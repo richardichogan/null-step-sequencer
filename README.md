@@ -1,46 +1,40 @@
 # Step Sequencer
 
-A MIDI step sequencer plugin for Ableton Live.
+A step sequencer for Ableton Live (AU and VST3). It follows Live's own clock and sends notes to any instrument.
 
-## Features
+The pattern goes round a ring. Taller blades are louder notes, and the arc at the foot of each one is how long it lasts.
 
-- 16-step sequencer with adjustable length (1-16 steps)
-- Multiple rate divisions: 1/4, 1/8, 1/16, 1/32, triplets
-- Swing control (0-100%)
-- Gate length control (1-100%)
-- Visual step grid with playback indicator
-- Click steps to toggle on/off
-- Sync to DAW tempo
+- 1 to 32 steps, at 1/4, 1/8, 1/16 or 1/32 notes
+- Note, velocity, length and chance for every step, and ties between them
+- Swing that leans every second step
+- Seven scales in any key, and an octave shift
+- Up to eight patterns, played one after another, each with its own number of repeats
+- Randomise, mutate, reverse, invert and Euclidean rhythms
 
-## Building
+## Use it
+
+1. Put it on a MIDI track. On a second MIDI track with an instrument, set **MIDI From** to the first track and choose Step Sequencer in the box below. Set **Monitor** to **In**.
+2. Click a step to add a note. Click a note to choose it, and click it again to take it away. Hold Shift to choose several.
+3. Drag a note away from the middle to make it louder. The sliders on the right change the steps you have chosen, or every note if you have chosen none.
+4. Press play in Live.
+
+On the left, click a pattern's light to switch it on or off, and its number of repeats to change it.
+
+## Build it
 
 ```bash
-cd step-sequencer
-mkdir build && cd build
-cmake ..
-make
+git clone --recurse-submodules https://github.com/richardichogan/null-step-sequencer.git
+cd null-step-sequencer
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
 ```
 
-## Usage in Ableton Live
+To check the timing, build and run the tests:
 
-1. Add the plugin to a MIDI track
-2. Route the output to an instrument
-3. Press play and the sequencer will generate MIDI notes
-4. Click on steps in the grid to enable/disable them
-5. Adjust parameters for different rhythms
+```bash
+cmake --build build --target SequencerTest && ./build/SequencerTest
+```
 
-## Controls
+## Status
 
-- **Steps**: Number of active steps (1-16)
-- **Rate**: Note division for step timing
-- **Swing**: Adds swing to odd-numbered steps
-- **Gate**: Length of each note (percentage of step duration)
-
-## Todo
-
-- [ ] Per-step note editing
-- [ ] Per-step velocity editing
-- [ ] Per-step probability
-- [ ] Pattern save/load
-- [ ] Multiple patterns
-- [ ] Randomization
+Beta. The window uses the Hanken Grotesk typeface, under the SIL Open Font License (`Source/look/fonts/LICENSE`).
